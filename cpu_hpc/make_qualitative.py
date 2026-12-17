@@ -23,12 +23,31 @@ from frames import iter_frames
 TITLES = {"bdd100k": "BDD100K", "highway": "Highway clip", "kitti": "KITTI raw", "real": "Real-world"}
 
 
-def pick_frame(eval_dir, name, lam, available):
+CLASS_COLORS = {1: "#d62728", 2: "#2ca02c", 3: "#1f77b4", 4: "#2ca02c", 6: "#9467bd", 8: "#ff7f0e",
+                17: "#7f7f7f", 18: "#7f7f7f"}          # person, bicycle, car, motorcycle, bus, truck, dog, cat
+BORDER = 0.04                                        # peak within 4% of the left/right/bottom edge = ego-vehicle part
+
+
+def peak_on_border(R):
+    h, w = R.shape
+    y, x = np.unravel_index(int(R.argmax()), R.shape)
+    m = BORDER
+    return x < m * w or x > (1 - m) * w or y > (1 - m) * h
+
+
+def pick_frame(eval_dir, name, lam, frame, seg, depth, p95):
+    """Frame where depth changed the critical band and the risk peak is NOT on the image border,
+    preferring the highest peak; falls back to any frame with a clean peak."""
     f = pd.read_csv(os.path.join(eval_dir, f"{name}_frames.csv"))
-    f = f[(f.variant == "exp") & (f.norm == "clip_p95") & np.isclose(f.lam, lam) & f.frame.isin(available)]
-    cand = f[f.dec_changed == 1]
-    cand = cand if len(cand) else f
-    return int(cand.sort_values("peak_risk").frame.iloc[-1])
+    f = f[(f.variant == "exp") & (f.norm == "clip_p95") & np.isclose(f.lam, lam) & f.frame.isin(set(frame.tolist()))]
+    index = {int(v): i for i, v in enumerate(frame)}
+    for cand in (f[f.dec_changed == 1], f[f.has_object == 1]):
+        for fi in cand.sort_values("peak_risk", ascending=False).frame:
+            k = index[int(fi)]
+            R = LUT[seg[k]] * np.exp(-lam * depth[k].astype(np.float32) / p95)
+            if R.max() > 0 and not peak_on_border(R):
+                return int(fi)
+    return int(f.sort_values("peak_risk").frame.iloc[-1])
 
 
 def main():
@@ -37,16 +56,25 @@ def main():
     ap.add_argument("--cache", default="../cache")
     ap.add_argument("--eval", default="../eval")
     ap.add_argument("--lam", type=float, default=2.0)
+    ap.add_argument("--frames", nargs="*", default=[], help="optional overrides, e.g. bdd100k=625")
     a = ap.parse_args()
+    override = {k: int(v) for k, v in (x.split("=") for x in a.frames)}
 
     rows = [s.split("=", 1) for s in a.sources]
     plt.rcParams.update({"font.size": 7, "font.family": "serif", "pdf.fonttype": 42})
-    fig, axs = plt.subplots(len(rows), 4, figsize=(7.16, 1.25 * len(rows) + 0.25), squeeze=False)
-    cmap = plt.get_cmap("tab10")
-    for r, (name, src) in enumerate(rows):
+    data = []
+    for name, src in rows:
         frame, seg, depth, _ = load(os.path.join(a.cache, name))
         p95 = float(np.percentile(depth[:: max(1, len(depth) // 200)].astype(np.float32), 95))
-        fi = pick_frame(a.eval, name, a.lam, set(frame.tolist()))
+        fi = override.get(name) or pick_frame(a.eval, name, a.lam, frame, seg, depth, p95)
+        data.append((name, src, frame, seg, depth, p95, fi))
+    ratios = [d[3].shape[1] / d[3].shape[2] for d in data]
+    panel_w = 7.16 / 4.15
+    fig = plt.figure(figsize=(7.16, sum(panel_w * r for r in ratios) + 0.55))
+    gs = fig.add_gridspec(len(data), 5, height_ratios=ratios, width_ratios=[1, 1, 1, 1, 0.04],
+                          hspace=0.06, wspace=0.03, left=0.05, right=0.95, top=0.95, bottom=0.08)
+    axs = np.array([[fig.add_subplot(gs[r, c]) for c in range(4)] for r in range(len(data))])
+    for r, (name, src, frame, seg, depth, p95, fi) in enumerate(data):
         k = int(np.nonzero(frame == fi)[0][0])
         rgb = next(iter_frames(src, fi, fi + 1, seg.shape[2]))[1]
         s, d = seg[k], depth[k].astype(np.float32)
@@ -54,13 +82,17 @@ def main():
         U = band_urgency(R)
 
         overlay = rgb.astype(np.float32) / 255
-        for j, c in enumerate([c for c in np.unique(s) if c > 0]):
+        for c in [c for c in np.unique(s) if c > 0]:
+            col = np.array(matplotlib.colors.to_rgb(CLASS_COLORS.get(int(c), "#bcbd22")))
             m = s == c
-            overlay[m] = 0.45 * overlay[m] + 0.55 * np.array(cmap(j % 10)[:3])
+            overlay[m] = 0.45 * overlay[m] + 0.55 * col
         panels = [(rgb, None), (overlay, None), (d, "magma_r"), (R, "inferno")]
         for col, (img, cm) in enumerate(panels):
             ax = axs[r, col]
-            im = ax.imshow(img, cmap=cm, vmin=0 if col == 3 else None, vmax=1.3 if col == 3 else None)
+            im = ax.imshow(img, cmap=cm, vmin=0 if col == 3 else None, vmax=1.3 if col == 3 else None,
+                           aspect="auto")
+            if col == 3:
+                risk_im = im
             ax.set_xticks([]); ax.set_yticks([])
             if col == 3:
                 h = R.shape[0]
@@ -73,10 +105,17 @@ def main():
     for col, t in enumerate(["Input", "YOLO26-seg masks", "DA3 depth (far = dark)",
                              rf"Risk $R$ ($\lambda$={a.lam:g}), critical band"]):
         axs[0, col].set_title(t, fontsize=7, pad=2)
-    fig.tight_layout(pad=0.2, w_pad=0.2, h_pad=0.3)
+    cax = fig.add_subplot(gs[:, 4])
+    fig.colorbar(risk_im, cax=cax).set_label("risk $R$", labelpad=2)
+    cax.tick_params(length=2, pad=1)
+    import matplotlib.patches as mpatches
+    legend = [mpatches.Patch(color=CLASS_COLORS[c], label=n) for c, n in
+              [(1, "person"), (3, "car"), (8, "truck"), (6, "bus"), (2, "bicycle/motorcycle")]]
+    fig.legend(handles=legend, loc="lower center", ncol=5, frameon=False, fontsize=6,
+               bbox_to_anchor=(0.5, 0.0))
     os.makedirs(a.eval, exist_ok=True)
     for ext in ("pdf", "png"):
-        fig.savefig(os.path.join(a.eval, f"fig3_qualitative.{ext}"), dpi=250)
+        fig.savefig(os.path.join(a.eval, f"fig3_qualitative.{ext}"), dpi=250, bbox_inches="tight", pad_inches=0.02)
     print("wrote", os.path.join(a.eval, "fig3_qualitative.pdf"))
 
 
