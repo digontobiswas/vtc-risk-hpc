@@ -1,0 +1,24 @@
+# Install torch first, from the CPU index (see setup_env.sh):
+#   pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
+# 2.6.0 is the newest CPU torch that PARAM Shakti's glibc supports (tested with this code).
+# torch 2.16 does NOT work with Depth Anything 3 (torch.jit.script was removed).
+# Install the rest with --prefer-binary so pip picks wheels that fit the old glibc.
+ultralytics==8.4.21
+numpy
+opencv-python-headless
+pandas
+matplotlib
+scipy
+# Depth Anything 3 import-time dependencies (tested on CPU; xformers is NOT needed for da3-base)
+einops
+huggingface_hub
+safetensors
+omegaconf
+imageio
+pillow
+moviepy==1.0.3
+addict
+plyfile
+trimesh
+pycolmap
+evo

@@ -1,0 +1,16 @@
+# created on PARAM Shakti, never pushed
+venv/
+depth-anything-3/
+weights/da3-base/
+hf_home/
+yolo_cfg/
+cache/
+data/kitti_raw/
+cpu_hpc/logs/
+cpu_hpc/jobs/chunks.txt
+miniforge3/
+__pycache__/
+*.pyc
+
+# keep notes and guides on the local PC only
+*.md
